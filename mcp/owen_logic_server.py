@@ -11,6 +11,8 @@ import csv
 import base64
 import copy
 import ctypes
+from contextlib import contextmanager, ExitStack
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -36,7 +38,7 @@ from xml.etree import ElementTree
 
 
 SERVER_NAME = "owen_logic"
-SERVER_VERSION = "0.73.67"
+SERVER_VERSION = "0.73.75"
 DEFAULT_EXE = Path(r"C:\Program Files\Owen\OWEN Logic\ProgramRelayFBD.exe")
 DEFAULT_CONVERTER_EXE = Path(
     r"C:\Program Files\Owen\OWEN Logic\ProjectJsonConverter\ProgramRelayFBD.exe"
@@ -122,6 +124,30 @@ kernel32 = ctypes.windll.kernel32 if os.name == "nt" else None
 
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "owen_logic_pr_port_owner",
+        "description": "Read-only Windows USB serial ownership observation for 5 seconds across OWEN Logic processes. Use only outside transfers. Does not connect to COM. Observed PID is not permanent ownership or write permission.",
+        "inputSchema": {"type": "object", "properties": {"port": {"type": "string"}},
+                        "required": ["port"], "additionalProperties": False},
+    },
+    {
+        "name": "owen_logic_pr_session",
+        "description": "begin guards the running editor against relaunch or verifies the optional tray lock. status checks the session. end releases only MCP-owned locks. Never end during transfer. No port access or write authorization.",
+        "inputSchema": {"type": "object", "properties": {"action": {"enum": ["begin","status","end"], "type": "string"}},
+                        "required": ["action"], "additionalProperties": False},
+    },
+    {
+        "name": "owen_logic_pr_link_watch",
+        "description": "Read only. Start with Information closed. Open Прибор → Информация within 40 seconds, wait for the full result, then close it, wait at least 5 seconds and open again. Measures editor status between new reports, not a write permit or continuous packet proof.",
+        "inputSchema": {"type": "object", "properties": {"port": {"type": "string"},
+                        "model": {"type": "string"}}, "required": ["port","model"], "additionalProperties": False},
+    },
+    {
+        "name": "owen_logic_pr_information_read",
+        "description": "Read only. Close any prior Information dialog. Start this observer, then open Прибор → Информация in the same editor within 20 s. Reads the new report after discovery. No independent COM connection, device writes or write permission.",
+        "inputSchema": {"type": "object", "properties": {"port": {"type": "string"}},
+                        "required": ["port"], "additionalProperties": False},
+    },
     {
         "name": "owen_logic_find_installation",
         "description": "Find the local OWEN Logic installation and report executable paths and versions.",
@@ -7187,7 +7213,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "owen_logic_send_hotkey",
-        "description": "Send a simple hotkey to a matching OWEN Logic window, for example CTRL+O.",
+        "description": "Send a documented offline shortcut to OWEN Logic. Raw device commands are blocked.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -7372,7 +7398,7 @@ COMPATIBILITY_TOOL_ALIASES: dict[str, dict[str, Any]] = {
     "owen_logic_send_hotkey_safe": {
         "mode": "hotkey_safe",
         "target": "owen_logic_shortcut_execute_guarded",
-        "note": "Safe hotkeys prefer guarded documented shortcuts; raw key sending remains a lower-level tool.",
+        "note": "Only documented offline shortcuts can use the key array.",
     },
     "owen_logic_simulator_read": {
         "mode": "direct",
@@ -7576,6 +7602,8 @@ def find_installation_data() -> dict[str, Any]:
     if env_exe:
         candidates.append(Path(env_exe))
     candidates.append(DEFAULT_EXE)
+    if os.environ.get("LOCALAPPDATA"):
+        candidates.append(Path(os.environ["LOCALAPPDATA"]) / "Programs/Owen/Owen Logic/ProgramRelayFBD.exe")
     candidates.append(Path(r"C:\Program Files (x86)\OWEN\OWEN Logic\ProgramRelayFBD.exe"))
 
     seen: set[str] = set()
@@ -9388,6 +9416,629 @@ def normalize_readback_plan(value: Any) -> list[str]:
     return [str(value).strip()] if str(value).strip() else []
 
 
+PR_WRITE_ACTIONS = {"download", "firmware_update", "replication_write"}
+PR_GUARD_LOG = (Path(os.environ.get("LOCALAPPDATA") or Path.home()) /
+                "OwenLogicMCP" / "pr-guard.jsonl")
+
+
+def _log_pr_check(result):
+    """Keep local diagnostics free of paths, titles, serial numbers and raw errors."""
+    fields = (
+        "action", "ok", "active", "passed", "pid", "process_checks", "elapsed_seconds",
+        "samples", "required_seconds", "duration_ms", "status_samples", "max_status_gap_ms",
+        "status_stable", "fresh_reports", "port", "owner_pid", "ownership_samples",
+        "positive_samples", "observation_ms", "observed_intervals", "port_owner_verified",
+        "continuous_ownership_verified", "continuous_replies_verified", "serial_confirmed",
+        "write_guard_passed", "write_started", "execution_permitted_by_this_tool",
+        "image_lock_verified", "image_lock_released", "image_lock_owner",
+    )
+    record = {k: result[k] for k in fields if k in result}
+    record["time"] = datetime.now().astimezone().isoformat()
+    PR_GUARD_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with PR_GUARD_LOG.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _win_function(lib, name, result, *args):
+    fn = getattr(lib, name)
+    fn.restype = result
+    fn.argtypes = args
+    return fn
+
+
+@contextmanager
+def _launch_gate():
+    """Exclude other MCP launches (including another exe path) during the operation."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = _win_function(k, "CreateEventW", wintypes.HANDLE, wintypes.LPVOID,
+                           wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+    close = _win_function(k, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    ctypes.set_last_error(0)
+    handle = create(None, True, False, r"Local\OwenLogicMCP.SingleEditor")
+    status = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(status)
+    try:
+        if status == 183:  # ERROR_ALREADY_EXISTS
+            raise RuntimeError("Идёт проверка или запуск ОВЕН Логик. Второй запуск запрещён")
+        yield
+    finally:
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _editor_binary(pid):
+    # Resolve the selected running process, never an arbitrary path from an RPC.
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_process = _win_function(k, "OpenProcess", wintypes.HANDLE, wintypes.DWORD,
+                                 wintypes.BOOL, wintypes.DWORD)
+    query = _win_function(k, "QueryFullProcessImageNameW", wintypes.BOOL, wintypes.HANDLE,
+                          wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    close = _win_function(k, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    process = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not query(process, 0, buf, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        path = Path(buf.value).resolve(strict=True)
+        if path.name.lower() != "programrelayfbd.exe" or path.parent.name.lower() == "projectjsonconverter":
+            raise RuntimeError("Выбранный процесс не является редактором ОВЕН Логик")
+        return path
+    finally:
+        close(process)
+
+
+@contextmanager
+def _protect_image(path):
+    """Read-only handle, no file edits. Windows closes it also on process exit."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = _win_function(k, "CreateFileW", wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD,
+                           wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    close = _win_function(k, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    invalid = wintypes.HANDLE(-1).value
+    def open_image(share):
+        return create(str(path), 0x80000000, share, None, 3, 0, None)  # GENERIC_READ, OPEN_EXISTING
+    lock = open_image(0)
+    if lock == invalid:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # A harmless second read-open must fail specifically with ERROR_SHARING_VIOLATION.
+        probe = open_image(7)
+        error = ctypes.get_last_error()
+        if probe != invalid:
+            close(probe)
+            raise RuntimeError("Блокировка повторного открытия редактора не сработала")
+        if error != 32:
+            raise ctypes.WinError(error)
+        yield
+    finally:
+        if not close(lock):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _check_tray_lock(pid, path):
+    """The tray owns the read lock. A marker alone never proves exclusion."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    event = _win_function(k, "OpenEventW", wintypes.HANDLE, wintypes.DWORD,
+                          wintypes.BOOL, wintypes.LPCWSTR)
+    wait = _win_function(k, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+    close = _win_function(k, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    signal = event(0x100000, False, rf"Local\OwenSingleInstance.Locked.{pid}")
+    if not signal:
+        raise RuntimeError("Нет подтверждения постоянной защиты выбранного редактора")
+    try:
+        if wait(signal, 0) != 0:
+            raise RuntimeError("Постоянная защита не активна")
+        probe = _win_function(k, "CreateFileW", wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD,
+                              wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        handle = probe(str(path), 0x80000000, 7, None, 3, 0, None)
+        if handle != wintypes.HANDLE(-1).value:
+            close(handle)
+            raise RuntimeError("Файл редактора доступен для повторного запуска")
+        code = ctypes.get_last_error()
+        if code != 32 or wait(signal, 0) != 0:
+            raise RuntimeError("Не подтверждена блокировка файла редактора")
+    finally:
+        close(signal)
+
+
+@contextmanager
+def _editor_lock(editor, path):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_protect_image(path))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:
+                raise
+            _check_tray_lock(editor[0], path)
+            yield True
+        else:
+            yield False
+
+
+def _check_session_lock(state):
+    if state["external_lock"]:
+        _check_tray_lock(state["editor"][0], state["path"])
+
+
+_pr_hold = None
+
+
+def _hold_monitor(state):
+    """Observe processes only, including during a possible manual transfer."""
+    while not state["stop"].wait(0.25):
+        try:
+            rows = tasklist_programrelay()
+            if len(rows) != 1 or rows[0].get("pid") != state["editor"][0]:
+                state["fault"] = "Изменился состав процессов ОВЕН Логик"
+                return
+            _check_session_lock(state)
+            state["checks"] += 1
+        except Exception:
+            state["fault"] = "Невозможно проверить процессы ОВЕН Логик"
+            return
+
+
+def pr_session(args):
+    """Explicit session for the single-threaded stdio server. No serial I/O."""
+    global _pr_hold
+    action = args.get("action")
+    if action not in ("begin", "status", "end"):
+        raise ValueError("Команды сеанса: begin, status, end")
+    if action == "begin":
+        if _pr_hold is not None:
+            raise RuntimeError("Уже действует блокировка повторного запуска")
+        editor = pr_editor_identity()
+        with ExitStack() as stack:
+            stack.enter_context(_launch_gate())
+            path = _editor_binary(editor[0])
+            external_lock = stack.enter_context(_editor_lock(editor, path))
+            if pr_editor_identity() != editor or _editor_binary(editor[0]) != path:
+                raise RuntimeError("Редактор изменился при включении защиты")
+            state = {"editor": editor, "path": path, "external_lock": external_lock, "stop": threading.Event(),
+                     "checks": 0, "fault": None, "start": time.monotonic()}
+            state["thread"] = threading.Thread(target=_hold_monitor, args=(state,), daemon=True)
+            state["thread"].start()
+            state["stack"] = stack.pop_all()
+            _pr_hold = state
+    state = _pr_hold
+    result = {"action": "session_" + action, "active": False,
+              "execution_permitted_by_this_tool": False, "port_owner_verified": False,
+              "write_started": False}
+    if state is None:
+        return {**result, "ok": action == "status"}
+    if action != "begin":
+        try:
+            _check_session_lock(state)
+            if not state["thread"].is_alive() or pr_editor_identity()[0] != state["editor"][0]:
+                state["fault"] = state["fault"] or "Редактор больше не подтверждён"
+        except Exception:
+            state["fault"] = state["fault"] or "Невозможно подтвердить единственный экземпляр"
+    if action == "end":
+        state["stop"].set()
+        try:
+            state["thread"].join(timeout=11)
+            if state["thread"].is_alive():
+                state["fault"] = "Задержка наблюдения за процессами"
+        finally:
+            _pr_hold = None
+            state["stack"].close()
+    result.update(ok=not state["fault"], active=_pr_hold is not None, pid=state["editor"][0],
+                  image_lock_owner="tray" if state["external_lock"] else "mcp",
+                  process_checks=state["checks"], fault=state["fault"],
+                  elapsed_seconds=round(time.monotonic()-state["start"], 3))
+    if action != "status":
+        try:
+            _log_pr_check(result)
+        except OSError:
+            if action == "begin":
+                state["stop"].set()
+                _pr_hold = None
+                state["stack"].close()
+            raise
+    return result
+
+
+@contextmanager
+def _single_editor(editor):
+    if _pr_hold is None:
+        with _single_operation(editor) as external_lock:
+            yield external_lock
+        return
+    state = _pr_hold
+    def validate():
+        _check_session_lock(state)
+        if (state["fault"] or not state["thread"].is_alive() or state["editor"] != editor
+                or pr_editor_identity() != editor or _editor_binary(editor[0]) != state["path"]):
+            state["fault"] = state["fault"] or "Редактор изменился во время удержания"
+            raise RuntimeError(state["fault"])
+    validate()
+    yield state["external_lock"]
+    validate()
+
+
+@contextmanager
+def _single_operation(editor):
+    # Scope is the entire read/diagnostic or preflight. There is NO writer.
+    # A future writer must keep this same scope from first check through completion.
+    with _launch_gate():
+        path = _editor_binary(editor[0])
+        with _editor_lock(editor, path) as external_lock:
+            if pr_editor_identity() != editor or _editor_binary(editor[0]) != path:
+                raise RuntimeError("Редактор изменился при установке блокировки")
+            yield external_lock
+            if external_lock:
+                _check_tray_lock(editor[0], path)
+            if pr_editor_identity() != editor or _editor_binary(editor[0]) != path:
+                raise RuntimeError("Редактор изменился во время проверки")
+
+
+
+def pr_editor_identity():
+    rows = tasklist_programrelay()
+    if any(row.get("image_name", "").lower() != "programrelayfbd.exe"
+           or type(row.get("pid")) is not int or row["pid"] <= 0 for row in rows):
+        raise RuntimeError("Невозможно проверить процессы ОВЕН Логик")
+    if len(rows) != 1:
+        raise RuntimeError(f"Требуется один экземпляр ОВЕН Логик, обнаружено {len(rows)}")
+    pid = rows[0]["pid"]
+    window = select_window({"pid": pid})
+    if window["pid"] != pid or not window["hwnd"] or not window["title"]:
+        raise RuntimeError("Не подтверждено окно ОВЕН Логик")
+    return pid, window["hwnd"], window["title"]
+
+
+def parse_pr_report(report, expected_port):
+    """Diagnostics only. OCR never supplies a serial number or a write permit."""
+    if report.get("discovery") is not True or report["port"] != expected_port:
+        raise ValueError("Не подтверждены начало обнаружения или выбранный порт")
+    ru, digits = report["ru"], report["digits"]
+    if (len(ru) < 4 or len(digits) < 3 or "Головное устройство" not in ru[0]
+            or "подключенного прибора" not in ru[1] or "Версия" not in ru[2]
+            or "времени цикла" not in ru[3]):
+        raise ValueError("Неполный ответ в окне информации")
+    # Require two independent renderings. Ambiguous characters are accepted
+    # only in numeric positions corroborated by the second OCR pass.
+    model = re.search(r"ПР([0-9ОЗБб]+-[0-9ОЗБб]+\.[0-9ОЗБб]+\.[0-9ОЗБб]+)$", ru[1])
+    numeric = re.search(r"[Pp]([0-9]{3}-[0-9]{2}\.[0-9]{4}\.[0-9]{2})$", digits[1])
+    fw = re.search(r"V([0-9]+\.[0-9]+)$", ru[2])
+    if (not model or not numeric or not fw
+            or model[1].translate(str.maketrans("ОЗБб", "0366")) != numeric[1]
+            or not digits[2].endswith("V" + fw[1])):
+        raise ValueError("Не удалось однозначно сверить модель и версию ПО")
+    cycle = re.search(r"([0-9]+[,.][0-9]+)\s*мс$", ru[3])
+    return {"ok": True, "port": expected_port, "model": "ПР" + numeric[1],
+            "firmware": fw[1], "cycle_ms_display": cycle[1] if cycle else None,
+            "source": "new_editor_information_dialog_after_discovery_ocr",
+            "serial_confirmed": False, "continuous_replies_verified": False,
+            "execution_permitted_by_this_tool": False, "write_started": False}
+
+
+def evaluate_pr_watch(data, port, model):
+    first, second = data["first"], data["second"]
+    if not first.get("dialog") or not second.get("dialog") or first["dialog"] == second["dialog"]:
+        raise ValueError("Нужны два новых окна информации")
+    a, b = parse_pr_report(first, port), parse_pr_report(second, port)
+    if a["model"] != model or b["model"] != model or a["firmware"] != b["firmware"]:
+        raise ValueError("Сменились модель или версия ПО")
+    samples = data["samples"]
+    if (not isinstance(samples, list) or len(samples) < 2 or
+            any(type(t) is not int or t < 0 for t in samples)):
+        raise ValueError("Нет отсчётов состояния")
+    gaps = [y-x for x,y in zip(samples,samples[1:])]
+    duration = samples[-1] - samples[0]
+    if min(gaps) < 0 or max(gaps) > 750 or duration < 5000 or samples[0] > 750:
+        raise ValueError("Наблюдение прервано или длилось менее пяти секунд")
+    return {**b, "source": "editor_status_between_two_fresh_reports",
+            "status_stable": True, "status_samples": len(samples),
+            "duration_ms": duration, "max_status_gap_ms": max(gaps),
+            "fresh_reports": 2, "write_guard_passed": False}
+
+
+def pr_link_watch(args):
+    record = {"action": "link_watch", "write_started": False, "write_guard_passed": False}
+    try:
+        record.update(pr_information_read(args, watch=True))
+    except Exception as exc:
+        record.update(ok=False, status_stable=False, reason=str(exc)[:200])
+    _log_pr_check(record)
+    return record
+
+
+class _PssHandleEntry64(ctypes.Structure):
+    """Windows SDK PSS_HANDLE_ENTRY x64. No target memory is read."""
+    _fields_ = [
+        ("handle", wintypes.HANDLE), ("flags", wintypes.DWORD),
+        ("object_type", wintypes.DWORD), ("capture_time", wintypes.FILETIME),
+        ("attributes", wintypes.DWORD), ("access", wintypes.DWORD),
+        ("counts_and_costs", wintypes.DWORD * 4), ("created", wintypes.FILETIME),
+        ("type_length", wintypes.WORD), ("type_name", ctypes.c_void_p),
+        ("name_length", wintypes.WORD), ("name", ctypes.c_void_p),
+        ("type_specific", ctypes.c_uint64 * 6),
+    ]
+
+
+def _usb_serial_path(port):
+    if not re.fullmatch(r"COM[1-9][0-9]{0,3}", port):
+        raise ValueError("Укажите порт COM")
+    query = _win_function(ctypes.WinDLL("kernel32", use_last_error=True), "QueryDosDeviceW",
+                          wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    name = ctypes.create_unicode_buffer(1024)
+    if not query(port, name, len(name)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not re.fullmatch(r"\\Device\\USBSER[0-9]+", name.value, re.I):
+        raise ValueError("Проверка рассчитана на последовательный порт USB ПР")
+    return name.value
+
+
+class _EditorUsbHandles:
+    """Only OWEN editor processes discovered locally, never a caller-provided PID."""
+    def __init__(self, pid):
+        if ctypes.sizeof(_PssHandleEntry64) != 136 or ctypes.sizeof(ctypes.c_void_p) != 8:
+            raise RuntimeError("Требуется 64-разрядный процесс Windows")
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        H, D, P = wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p
+        self.close = _win_function(k, "CloseHandle", wintypes.BOOL, H)
+        self.capture = _win_function(k, "PssCaptureSnapshot", D, H, D, D, P)
+        self.free = _win_function(k, "PssFreeSnapshot", D, H, H)
+        self.marker_create = _win_function(k, "PssWalkMarkerCreate", D, P, P)
+        self.marker_free = _win_function(k, "PssWalkMarkerFree", D, H)
+        self.walk = _win_function(k, "PssWalkSnapshot", D, H, D, H, P, D)
+        self.duplicate = _win_function(k, "DuplicateHandle", wintypes.BOOL,
+                                       H, H, H, P, D, wintypes.BOOL, D)
+        self.file_type = _win_function(k, "GetFileType", D, H)
+        self.query_name = _win_function(ctypes.WinDLL("ntdll"), "NtQueryObject",
+                                        ctypes.c_long, H, D, P, D, P)
+        self.wait = _win_function(k, "WaitForSingleObject", D, H, D)
+        self.pid = pid
+        self.image = _editor_binary(pid)
+        # SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE
+        self.process = _win_function(k, "OpenProcess", H, D, wintypes.BOOL, D)(0x100440, False, pid)
+        if not self.process:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def __enter__(self):
+        try:
+            self.check_alive()
+            if _editor_binary(self.pid) != self.image:
+                raise RuntimeError("Сменился процесс редактора")
+            return self
+        except BaseException:
+            self.close(self.process)
+            raise
+
+    def __exit__(self, *exc):
+        self.close(self.process)
+
+    def check_alive(self):
+        if self.wait(self.process, 0) != 258:  # WAIT_TIMEOUT: process still running
+            raise RuntimeError("Исходный процесс редактора завершился")
+
+    def _matches(self, handle, path):
+        # Zero requested rights, no inheritance, no DUPLICATE_CLOSE_SOURCE.
+        # Never open the port or retain a reference between samples.
+        ref = wintypes.HANDLE()
+        if not self.duplicate(self.process, handle, wintypes.HANDLE(-1), ctypes.byref(ref), 0, False, 0):
+            code = ctypes.get_last_error()
+            if code == 6:  # editor closed the handle since the snapshot
+                return False
+            raise ctypes.WinError(code)
+        try:
+            if self.file_type(ref) != 2:  # FILE_TYPE_CHAR only, never query pipes
+                return False
+            buf = ctypes.create_string_buffer(2048)
+            if self.query_name(ref, 1, buf, len(buf), None) != 0:
+                raise RuntimeError("Windows не подтвердила имя устройства")
+            size = wintypes.WORD.from_buffer(buf).value
+            address = ctypes.c_void_p.from_buffer(buf, 8).value
+            if not size:
+                return False
+            if (size % 2 or not address or
+                    not ctypes.addressof(buf) <= address <= ctypes.addressof(buf) + len(buf) - size):
+                raise RuntimeError("Недопустимый ответ Windows")
+            return ctypes.wstring_at(address, size // 2).casefold() == path.casefold()
+        finally:
+            self.close(ref)
+
+    def owns(self, path):
+        self.check_alive()
+        snap, marker = wintypes.HANDLE(), wintypes.HANDLE()
+        def checked(code):
+            if code:
+                raise ctypes.WinError(code)
+        # PSS handle information only, no address-space clone or thread capture.
+        checked(self.capture(self.process, 0x3C, 0, ctypes.byref(snap)))
+        try:
+            checked(self.marker_create(None, ctypes.byref(marker)))
+            try:
+                entry = _PssHandleEntry64()
+                while True:
+                    code = self.walk(snap, 2, marker, ctypes.byref(entry), ctypes.sizeof(entry))
+                    if code == 259:  # ERROR_NO_MORE_ITEMS
+                        return False
+                    checked(code)
+                    # OWEN Logic 3.4.381 USB serial read/write access mask.
+                    if entry.object_type == 0 and entry.access == 0x12019F:
+                        if self._matches(entry.handle, path):
+                            return True
+            finally:
+                self.marker_free(marker)
+        finally:
+            self.free(self.process, snap)
+
+
+def _owner_pids():
+    rows = tasklist_programrelay()
+    if not rows or any(type(r.get("pid")) is not int or r["pid"] <= 0 or
+                       r.get("image_name", "").lower() != "programrelayfbd.exe" for r in rows):
+        raise RuntimeError("Не удалось подтвердить список процессов ОВЕН Логик")
+    return sorted(r["pid"] for r in rows)
+
+
+def _owner_summary(samples, expected_pid=None):
+    observed = sorted({pid for _, group in samples for pid in group})
+    bursts = sum(bool(group) and (not i or group != samples[i-1][1])
+                 for i, (_, group) in enumerate(samples))
+    unique = len(observed) == 1 and (expected_pid is None or observed[0] == expected_pid)
+    return dict(port_owner_verified=unique, observed_owner_pids=observed,
+                owner_pid=observed[0] if unique else None,
+                last_sample_pids=list(samples[-1][1]) if samples else [],
+                ownership_samples=len(samples), positive_samples=sum(bool(g) for _, g in samples),
+                observed_intervals=bursts, observation_ms=samples[-1][0] if samples else 0,
+                continuous_ownership_verified=False, write_guard_passed=False,
+                execution_permitted_by_this_tool=False, write_started=False)
+
+
+def _observe_port(port, *, editor=None, stop=None):
+    path = _usb_serial_path(port)
+    pids = _owner_pids()
+    if editor and pids != [editor[0]]:
+        raise RuntimeError("Для чтения требуется один выбранный редактор")
+    with ExitStack() as stack:
+        readers = [stack.enter_context(_EditorUsbHandles(pid)) for pid in pids]
+        samples = []
+        started = time.monotonic()
+        while True:
+            if _usb_serial_path(port) != path:
+                raise RuntimeError("Сменился системный путь порта")
+            hits = tuple(r.pid for r in readers if r.owns(path))
+            elapsed = time.monotonic() - started
+            samples.append((int(elapsed * 1000), hits))
+            if stop is None:
+                if elapsed >= 5:
+                    break
+                time.sleep(0.06)
+            elif stop.wait(0.06):
+                break
+        if _owner_pids() != pids or _usb_serial_path(port) != path:
+            raise RuntimeError("Изменился порт или список редакторов")
+        for r in readers:
+            r.check_alive()
+        data = _owner_summary(samples, editor[0] if editor else None)
+        data.update(port=port, device_path=path, editor_pids=pids,
+                    owner_scope="observed_in_owen_editors_only", opened_serial_port=False)
+        return data
+
+
+def pr_port_owner(args):
+    port = str(args.get("port","")).upper()
+    data = _observe_port(port)
+    result = dict(data, action="port_owner", ok=data["port_owner_verified"])
+    _log_pr_check(result)
+    windows = enum_windows(owen_only=False)
+    result["editors"] = [{"pid": pid, "window_handles": [w["hwnd"] for w in windows
+                          if w["pid"] == pid and w["title"].lower().startswith("owen logic")]}
+                         for pid in data["editor_pids"]]
+    return result
+
+
+def pr_information_read(args, *, watch=False):
+    editor = pr_editor_identity()
+    with _single_editor(editor) as external_lock:
+        stop = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            probe = pool.submit(_observe_port, str(args.get("port","")).upper(), editor=editor, stop=stop)
+            try:
+                result = _read_protected_information(args, editor, watch)
+            finally:
+                stop.set()
+            evidence = probe.result()
+    if result["port"] != evidence["port"]:
+        raise RuntimeError("Порт редактора не совпадает с проверенным портом")
+    return {**result, **evidence, "pid": editor[0], "image_lock_verified": True,
+            "image_lock_owner": "tray" if external_lock else "mcp",
+            "image_lock_released": _pr_hold is None and not external_lock, "ok": evidence["port_owner_verified"]}
+
+
+def _read_protected_information(args, editor, watch):
+    port = str(args.get("port", "")).upper()
+    if not re.fullmatch(r"COM[1-9][0-9]{0,3}", port):
+        raise ValueError("Укажите ожидаемый порт COM")
+    script = Path(__file__).with_name("pr_info_readonly.ps1").read_text(encoding="utf-8-sig")
+    command = "& {\n" + script + "\n} -EditorId %d -Main %d" % editor[:2]
+    if watch:
+        model = str(args.get("model", ""))
+        if not re.fullmatch(r"ПР[0-9]{3}-[0-9]{2}\.[0-9]{4}\.[0-9]{2}", model):
+            raise ValueError("Укажите модель ПР полностью")
+        command += f" -WatchLink -WaitSeconds 40 -ExpectedPort '{port}' -ExpectedModel '{model}'"
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    proc = subprocess.run([str(exe), "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                           base64.b64encode(command.encode("utf-16le")).decode("ascii")],
+                          capture_output=True, timeout=155 if watch else 40, creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode:
+        error = proc.stderr.decode("utf-8", "replace")
+        message = re.search(r'<S S="Error">([^<\r\n]+)', error)
+        raise RuntimeError(message[1].split("_x000D_")[0][:160] if message else "Нет свежего отчёта ОВЕН Логик")
+    if pr_editor_identity() != editor:
+        raise RuntimeError("Окно редактора сменилось")
+    report = json.loads(proc.stdout.decode("utf-8-sig"))
+    return evaluate_pr_watch(report, port, model) if watch else parse_pr_report(report, port)
+
+
+def pr_editor_reply(editor, expected):
+    # No supported request/response bridge yet. Never use a cached UI status,
+    # client-supplied evidence, or a parallel COM reader as a substitute.
+    raise RuntimeError("Нет подтверждённых свежих ответов ПР через этот экземпляр ОВЕН Логик")
+
+
+def pr_write_guard(action, details):
+    """No reusable permit. Only internal adapters may supply live evidence."""
+    result = {"action": action, "passed": False, "samples": 0, "required_seconds": 5,
+              "write_started": False}
+    try:
+        editor = pr_editor_identity()
+        result["pid"] = editor[0]
+        with _single_editor(editor) as external_lock:
+            result["image_lock_verified"] = True
+            result["image_lock_owner"] = "tray" if external_lock else "mcp"
+            expected = tuple(str(details.get(k) or "").strip().upper()
+                             for k in ("port", "device_model", "serial_number"))
+            if not all(expected):
+                raise RuntimeError("Нужны порт, модель и серийный номер выбранного ПР")
+            first = previous = sequence = None
+            for _ in range(32):
+                if pr_editor_identity() != editor:
+                    raise RuntimeError("Сменился процесс или окно ОВЕН Логик")
+                requested = time.monotonic()
+                # Adapter must initiate a new read on this editor and return the
+                # actual target, reply sequence and monotonic receive timestamp.
+                reply = pr_editor_reply(editor, expected)
+                now = time.monotonic()
+                if (reply["ok"] is not True or reply["editor"] != editor
+                        or reply["target"] != expected):
+                    raise RuntimeError("Ошибка связи или смена прибора, порта либо окна")
+                stamp, seq = reply["received"], reply["sequence"]
+                if (type(seq) is not int or not requested <= stamp <= now
+                        or now - requested > 0.5 or (sequence is not None and seq <= sequence)):
+                    raise RuntimeError("Нет свежего ответа ПР или превышено время ожидания")
+                if previous is not None and not 0 < stamp - previous <= 0.75:
+                    raise RuntimeError("Прерван интервал проверки связи")
+                if first is None:
+                    first = stamp
+                previous, sequence = stamp, seq
+                result["samples"] += 1
+                result["elapsed_seconds"] = round(stamp - first, 3)
+                if stamp - first >= 5:
+                    if pr_editor_identity() != editor or time.monotonic() - stamp > 0.5:
+                        raise RuntimeError("Изменение окна или устаревший ответ перед командой")
+                    result["passed"] = True
+                    break
+                time.sleep(0.25)
+            else:
+                raise RuntimeError("Нет пяти секунд стабильной связи")
+        result["image_lock_released"] = _pr_hold is None and not external_lock
+    except Exception as exc:
+        result.update(passed=False, reason=str(exc) or type(exc).__name__)
+    try:
+        _log_pr_check(result)
+    except OSError:
+        result.update(passed=False, reason="Не удалось записать проверку в локальный журнал")
+    return result
+
+
 def live_device_preflight(args: dict[str, Any]) -> dict[str, Any]:
     requested_action = str(args.get("action") or "")
     action = normalize_live_device_action(requested_action)
@@ -9464,6 +10115,11 @@ def live_device_preflight(args: dict[str, Any]) -> dict[str, Any]:
         if not backup_confirmed:
             issues.append("backup_confirmed=true is required for dangerous live-device actions")
 
+    write_guard = None
+    if action in PR_WRITE_ACTIONS:
+        write_guard = pr_write_guard(action, target["details"])
+        if not write_guard["passed"]:
+            issues.append(write_guard["reason"])
     preflight_passed = not issues
     required_backup_steps = list(action_meta.get("backup_steps", [])) if action_meta else []
     required_readback_steps = list(action_meta.get("readback_steps", [])) if action_meta else []
@@ -9481,6 +10137,7 @@ def live_device_preflight(args: dict[str, Any]) -> dict[str, Any]:
         "action": action,
         "risk_class": risk_class,
         "preflight_passed": preflight_passed,
+        "write_guard": write_guard,
         "issues": issues,
         "target": target,
         "required_confirmation_phrase": required_confirmation,
@@ -39313,12 +39970,60 @@ def st_lint(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def launch_owen_logic(args: dict[str, Any]) -> dict[str, Any]:
+    with _launch_gate():
+        return _launch_owen_logic(args)
+
+
+def _on_demand_helper(exe):
+    """The per-user installer opts in explicitly. Never wrap another installation."""
+    local = os.environ.get("LOCALAPPDATA")
+    if os.name != "nt" or not local:
+        return None
+    programs = Path(local) / "Programs"
+    if exe.resolve() != (programs / "Owen/Owen Logic/ProgramRelayFBD.exe").resolve():
+        return None
+    folder = programs / "OwenSingleInstance"
+    if not (folder / "on-demand.v1").is_file():
+        return None
+    helper = folder / "OwenSingleInstance.exe"
+    if not helper.is_file():
+        raise FileNotFoundError("The configured OWEN launch guard is missing")
+    if tasklist_programrelay():
+        raise RuntimeError("An editor is already running or its status is unknown")
+    return helper
+
+
+def _guarded_editor_pid(helper, proc, exe):
+    # The helper is the parent. Never report its PID as an editor window target.
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError("OWEN launch guard exited before lock confirmation")
+        try:
+            row = (helper.parent / "status.txt").read_text(encoding="utf-8-sig").split()
+        except (FileNotFoundError, PermissionError):
+            row = []
+        if len(row) == 3 and row[2] == str(proc.pid):
+            if row[0] == "LOCKED":
+                pid = int(row[1])
+                if _owner_pids() != [pid] or _editor_binary(pid) != exe.resolve():
+                    raise RuntimeError("Unexpected editor identity after guarded launch")
+                _check_tray_lock(pid, exe)
+                return pid
+            if row[0] in ("CONFLICT", "OTHER"):
+                raise RuntimeError("Conflicting editor during guarded launch")
+        time.sleep(0.1)
+    raise RuntimeError("OWEN launch guard not confirmed. Inspect the editor before retrying.")
+
+
+def _launch_owen_logic(args: dict[str, Any]) -> dict[str, Any]:
     install = find_installation_data()
     exe = Path(args.get("exe_path") or install["executable"])
     if not exe.exists():
         raise FileNotFoundError(f"OWEN Logic executable not found: {exe}")
 
-    command = [str(exe)]
+    helper = _on_demand_helper(exe)
+    command = [str(helper or exe)]
     project_path = args.get("project_path")
     if project_path:
         project = Path(project_path).expanduser().resolve()
@@ -39328,15 +40033,21 @@ def launch_owen_logic(args: dict[str, Any]) -> dict[str, Any]:
 
     runtime_env, runtime_env_fixes = windows_gui_runtime_env()
     proc = subprocess.Popen(command, cwd=str(exe.parent), env=runtime_env)
+    pid = _guarded_editor_pid(helper, proc, exe) if helper else proc.pid
     wait_seconds = float(args.get("wait_seconds", 5))
     if wait_seconds > 0:
         time.sleep(min(wait_seconds, 60))
 
+    if helper:
+        if proc.poll() is not None or _owner_pids() != [pid]:
+            raise RuntimeError("Guarded editor changed during startup")
+        _check_tray_lock(pid, exe)
     return {
-        "pid": proc.pid,
+        "pid": pid,
+        "guard_pid": proc.pid if helper else None,
         "command": command,
         "runtime_env_fixes": runtime_env_fixes,
-        "windows": enum_windows(pid=proc.pid, owen_only=False),
+        "windows": enum_windows(pid=pid, owen_only=False),
     }
 
 
@@ -39946,7 +40657,7 @@ def compatibility_tool_alias(name: str, args: dict[str, Any]) -> dict[str, Any]:
             **base,
             "target_tool": "owen_logic_send_hotkey",
             "target_result": target_result,
-            "guardrail_note": "No shortcut name was supplied, so the lower-level hotkey sender was used.",
+            "guardrail_note": "The key array was checked against the offline shortcut list.",
         }
 
     if mode == "simulator_action":
@@ -39957,15 +40668,17 @@ def compatibility_tool_alias(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if mode == "live_preflight":
         preflight_args = dict(args)
-        preflight_args.setdefault("action", meta["action"])
+        preflight_args["action"] = meta["action"]
         preflight_args.setdefault("dry_run", True)
+        check = live_device_preflight(preflight_args)
         return {
             **base,
+            "ok": check["preflight_passed"],
             "execution_policy": "preflight_only_no_live_device_executor",
             "opened_serial_port": False,
             "opened_network_socket": False,
             "live_device_action_executed": False,
-            "preflight": live_device_preflight(preflight_args),
+            "preflight": check,
         }
 
     if mode == "network_guardrail":
@@ -40080,6 +40793,14 @@ def call_tool(name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
         return tool_result(compiler_diagnostics_case_probe(args))
     if name == "owen_logic_live_device_preflight":
         return tool_result(live_device_preflight(args))
+    if name == "owen_logic_pr_information_read":
+        return tool_result(pr_information_read(args))
+    if name == "owen_logic_pr_link_watch":
+        return tool_result(pr_link_watch(args))
+    if name == "owen_logic_pr_session":
+        return tool_result(pr_session(args))
+    if name == "owen_logic_pr_port_owner":
+        return tool_result(pr_port_owner(args))
     if name == "owen_logic_list_windows":
         return tool_result(
             enum_windows(
@@ -40324,7 +41045,14 @@ def call_tool(name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
     if name == "owen_logic_focus_window":
         return tool_result(focus_window(args))
     if name == "owen_logic_send_hotkey":
-        return tool_result(send_hotkey(args))
+        keys = args.get("keys")
+        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise ValueError("Invalid shortcut")
+        chord = [k.strip().upper() for k in keys]
+        if not any(row["keys"] == chord and row["risk"] in
+                   {"safe_read", "safe_runtime", "safe_write_project"} for row in SHORTCUTS):
+            raise ValueError("Прямые команды прибора и произвольные клавиши заблокированы")
+        return tool_result(send_hotkey({**args, "keys": chord}))
     if name == "owen_logic_smoke_test":
         return tool_result(smoke_test(args))
     raise KeyError(f"Unknown tool: {name}")

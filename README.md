@@ -74,6 +74,16 @@ python -m pip install -r requirements.txt
 
 The MCP server itself is intentionally lightweight. The PR200 emulator and visual tools use extra packages listed in `requirements.txt`.
 
+## Read-only PR controller diagnostics on Windows
+
+See [editor sessions, USB COM ownership and device reports](mcp/pr-diagnostics.md)
+for prerequisites, examples and changes to shortcut and preflight behavior.
+These checks do not authorize a download or a firmware update.
+
+The optional [Windows single-instance helper](tools/OwenSingleInstance/README.md)
+also covers manual launches from the desktop, Start menu and `.owle` files.
+It requires separate installation. Running the MCP server does not install it.
+
 ## Quick Checks
 
 Compile all Python files:
